@@ -1,0 +1,36 @@
+#!/bin/sh
+#
+# /data/rc.local - Victron Cerbo GX Custom Startup Script
+#
+# This script is executed automatically on boot by the Cerbo GX.
+# It starts the GPS Bridge to automatically update VRM location from MQTT.
+#
+# Installation:
+# 1. Copy this file to /data/rc.local on your Cerbo GX
+# 2. Make it executable: chmod +x /data/rc.local
+# 3. Reboot or run manually: /data/rc.local
+#
+# The Cerbo GX will automatically execute /data/rc.local on every boot.
+# See: https://www.victronenergy.com/live/ccgx:root_access
+#
+
+# Log file for GPS startup debugging
+LOG_FILE="/var/log/gps_startup.log"
+
+# Wait for system services to initialize
+# Adjust this delay if needed based on your system
+sleep 10
+
+# Start the GPS Bridge Manager
+echo "$(date): Starting GPS system..." >> "$LOG_FILE"
+/data/gps_manager.py start >> "$LOG_FILE" 2>&1
+
+# Check if startup was successful
+if [ $? -eq 0 ]; then
+    echo "$(date): GPS system started successfully" >> "$LOG_FILE"
+else
+    echo "$(date): GPS system failed to start (exit code: $?)" >> "$LOG_FILE"
+fi
+
+# Optional: Add other custom startup commands below
+# Example: Start additional services, mount drives, etc.
