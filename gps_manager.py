@@ -533,106 +533,63 @@ class GPSManager:
             self.logger.log("ERROR: Bridge process died", "ERROR")
             return False
 
-    def start_gps_service(self):
-        self.logger.log("Starting GPS service...", "INFO")
+	def start_gps_service(self):
+		self.logger.log("Starting GPS service...", "INFO")
 
-        cmd = [self.gps_dbus_path,
-               '-v', '--banner', '--dbus', 'system',
-               '--timeout', '60', '-s', '/dev/ttyACM0', '-b', '4800']
+		# Use setsid to completely detach from controlling terminal
+		cmd = f"setsid {self.gps_dbus_path} --banner --dbus system --timeout 60 -s /dev/ttyACM0 -b 4800 </dev/null >/dev/null 2>&1 &"
+		
+		self.logger.log(f"Running: {cmd}", "DEBUG")
+		
+		subprocess.run(cmd, shell=True, check=False)
+		
+		time.sleep(3)
 
-        self.logger.log(f"Running: {' '.join(cmd)}", "DEBUG")
+		# Find PID
+		result = subprocess.run(['ps'], capture_output=True, text=True)
+		gps_pid = None
+		for line in result.stdout.splitlines():
+			if 'gps_dbus' in line and '/dev/ttyACM0' in line and 'grep' not in line:
+				parts = line.split()
+				gps_pid = int(parts[0])
+				break
 
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+		if not gps_pid:
+			self.logger.log("ERROR: Could not find gps_dbus process", "ERROR")
+			return False
 
-        with open(self.service_pid_file, 'w') as f:
-            f.write(str(proc.pid))
+		with open(self.service_pid_file, 'w') as f:
+			f.write(str(gps_pid))
 
-        self.logger.log(f"GPS service started with PID {proc.pid}", "INFO")
+		self.logger.log(f"GPS service started with PID {gps_pid}", "INFO")
 
-        for i in range(15):
-            time.sleep(1)
+		# Health checks
+		for i in range(5):
+			time.sleep(1)
+			if not self.get_pid(self.service_pid_file):
+				self.logger.log("ERROR: GPS service died during startup", "ERROR")
+				return False
+			self.logger.log(f"Service health check {i+1}/5: OK", "VERBOSE")
 
-            if not self.get_pid(self.service_pid_file):
-                self.logger.log("ERROR: GPS service died during startup", "ERROR")
+		# Final D-Bus verification
+		time.sleep(2)
+		try:
+			result = subprocess.run(
+				['dbus-send', '--system', '--print-reply',
+				 '--dest=org.freedesktop.DBus', '/org/freedesktop/DBus',
+				 'org.freedesktop.DBus.ListNames'],
+				capture_output=True, text=True, timeout=5
+			)
+			
+			if 'com.victronenergy.gps' in result.stdout:
+				self.logger.log("GPS service registered on D-Bus", "INFO")
+			else:
+				self.logger.log("WARNING: GPS service not found on D-Bus (may need more time)", "VERBOSE")
+		except Exception as e:
+			self.logger.log(f"Could not verify D-Bus registration: {e}", "DEBUG")
 
-                try:
-                    stdout, stderr = proc.communicate(timeout=1)
-                    if stdout:
-                        self.logger.log(f"Service stdout: {stdout.decode('utf-8', errors='ignore')}", "DEBUG")
-                    if stderr:
-                        self.logger.log(f"Service stderr: {stderr.decode('utf-8', errors='ignore')}", "ERROR")
-                except:
-                    pass
-
-                return False
-
-            self.logger.log(f"Service health check {i+1}/15: OK", "VERBOSE")
-
-        self.logger.log("GPS service is running", "INFO")
-        return True
-
-    def status(self):
-        print("=== GPS System Status ===")
-
-        bridge_pid = self.get_pid(self.bridge_pid_file)
-        if bridge_pid:
-            print(f"GPS Bridge: RUNNING (PID {bridge_pid})")
-            if self.logger.verbose:
-                result = subprocess.run(['ps'], capture_output=True, text=True)
-                for line in result.stdout.splitlines():
-                    if str(bridge_pid) in line:
-                        print(f"  {line}")
-        else:
-            print("GPS Bridge: NOT RUNNING")
-
-        service_pid = self.get_pid(self.service_pid_file)
-        if service_pid:
-            print(f"GPS Service: RUNNING (PID {service_pid})")
-            if self.logger.verbose:
-                result = subprocess.run(['ps'], capture_output=True, text=True)
-                for line in result.stdout.splitlines():
-                    if str(service_pid) in line:
-                        print(f"  {line}")
-        else:
-            print("GPS Service: NOT RUNNING")
-
-        if os.path.exists("/dev/ttyACM0"):
-            print("Virtual GPS device: PRESENT")
-            subprocess.run(['ls', '-l', '/dev/ttyACM0'])
-
-            if self.check_gps_data(timeout=2):
-                print("GPS data: FLOWING")
-                if self.logger.debug:
-                    print("\nSample data (first 3 lines):")
-                    try:
-                        proc = subprocess.Popen(['cat', '/dev/ttyACM0'], stdout=subprocess.PIPE)
-                        for i in range(3):
-                            line = proc.stdout.readline()
-                            if line:
-                                print(f"  {line.decode('ascii', errors='ignore').strip()}")
-                        proc.terminate()
-                        proc.wait(timeout=1)
-                    except:
-                        pass
-            else:
-                print("GPS data: NO DATA")
-        else:
-            print("Virtual GPS device: MISSING")
-
-        if os.path.exists(FILE_PATHS['virtual_device']):
-            print("Internal virtual device: PRESENT")
-        else:
-            print("Internal virtual device: MISSING")
-
-        print("\nActive socat processes:")
-        result = subprocess.run(['pgrep', '-a', 'socat'], capture_output=True, text=True)
-        print(result.stdout if result.stdout else "  None")
-
-        print("Active gps_dbus processes:")
-        result = subprocess.run(['pgrep', '-a', 'gps_dbus'], capture_output=True, text=True)
-        print(result.stdout if result.stdout else "  None")
-
-        print("\nTo check GPS values in UI: Settings > Debug & Develop > Values > gps")
+		self.logger.log("GPS service is running", "INFO")
+		return True
 
     def start(self):
         self.logger.log("Starting GPS system...", "INFO")
