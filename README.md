@@ -2,6 +2,11 @@
 
 Automatically update your Victron VRM portal location using GPS coordinates from an MQTT broker, enabling accurate solar production forecasts based on your current position.
 
+For a driver that disappears after startup, see [the diagnostic deployment guide](TROUBLESHOOTING.md).
+The manager writes child logs to `/var/log/gps-manager-driver.log` and
+`/var/log/gps-manager-bridge.log`. `status` no longer reads the serial endpoint:
+competing reads can starve the GPS driver and cause it to exit.
+
 ## 📋 Table of Contents
 
 - [Motivation](#motivation)
@@ -160,6 +165,10 @@ GPS_UPDATE_CONFIG = {
 
 ### Example Output
 
+The following is historical output from the older manager. The current status
+reports `GPS data: NOT PROBED`, lists the driver readers and exact D-Bus owner,
+and does not consume serial data. Use the UI or D-Bus to verify an actual fix.
+
 Starting the service with verbose output:
 
 ```
@@ -285,7 +294,11 @@ You should see:
 - **GPS Bridge: RUNNING**
 - **GPS Service: RUNNING**
 - **Virtual GPS device: PRESENT**
-- **GPS data: FLOWING**
+- **GPS data: NOT PROBED** (deliberate: status must not steal driver input)
+
+A running process and D-Bus registration do not prove that a valid fix exists.
+Check `/Fix` and the coordinates using the UI or the commands in
+[TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 
 ### UI Verification
 
@@ -352,6 +365,11 @@ killall gps_dbus
 - Check firewall rules
 
 ### GPS Data Not Flowing
+
+Do not read `/dev/ttyACM0` while the GPS driver is running. A PTY is not a
+broadcast stream: `cat` competes with the driver for bytes. `test-data` now refuses
+to read while a GPS driver uses that endpoint. Stop the driver before raw-data
+inspection; prefer the non-invasive checks in [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 
 ```bash
 # Test GPS data output

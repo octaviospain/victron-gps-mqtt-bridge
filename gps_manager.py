@@ -50,7 +50,8 @@ Troubleshooting:
 ----------------
 - Check status: /data/gps_manager.py status
 - View startup logs: cat /var/log/gps_startup.log
-- View gps-dbus logs: cat /var/log/gps-dbus.ttyACM0/current
+- View managed driver logs: cat /var/log/gps-manager-driver.log
+- View managed bridge logs: cat /var/log/gps-manager-bridge.log
 - Test MQTT connection: mosquitto_sub -h <host> -u <user> -P <pass> -t <topic> -C 1
 - Kill conflicting services: killall gps_dbus
 
@@ -64,6 +65,8 @@ import signal
 import sys
 import threading
 import argparse
+import select
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -104,9 +107,12 @@ GPS_UPDATE_CONFIG = {
 # File Paths (usually don't need to change these)
 FILE_PATHS = {
     'virtual_device': '/tmp/ttyV0',
+    'gps_device': '/dev/ttyACM0',
     'bridge_pid_file': '/tmp/gps_bridge.pid',
     'service_pid_file': '/tmp/gps_service.pid',
-    'gps_dbus_path': '/opt/victronenergy/gps-dbus/gps_dbus'
+    'gps_dbus_path': '/opt/victronenergy/gps-dbus/gps_dbus',
+    'bridge_log': '/var/log/gps-manager-bridge.log',
+    'service_log': '/var/log/gps-manager-driver.log'
 }
 
 # ============================================================================
@@ -134,6 +140,7 @@ class GPSBridge:
         self.socat_proc = None
         self.virtual_device = FILE_PATHS['virtual_device']
         self.pid_file = FILE_PATHS['bridge_pid_file']
+        self.gps_device = FILE_PATHS['gps_device']
 
         self.mqtt_host = MQTT_CONFIG['host']
         self.mqtt_port = MQTT_CONFIG['port']
@@ -167,8 +174,10 @@ class GPSBridge:
     def create_virtual_gps(self):
         self.logger.log("Creating virtual serial devices...", "INFO")
 
-        for device in ["/dev/ttyACM0", self.virtual_device]:
-            if os.path.exists(device):
+        for device in [self.gps_device, self.virtual_device]:
+            if os.path.lexists(device):
+                if not os.path.islink(device):
+                    raise RuntimeError(f"Refusing to replace a non-symlink device: {device}")
                 try:
                     os.unlink(device)
                     self.logger.log(f"Removed existing device: {device}", "DEBUG")
@@ -177,14 +186,15 @@ class GPSBridge:
 
         cmd = ['socat',
                f'pty,raw,echo=0,link={self.virtual_device}',
-               f'pty,raw,echo=0,link=/dev/ttyACM0']
+               f'pty,raw,echo=0,link={self.gps_device}']
 
         self.logger.log(f"Starting socat: {' '.join(cmd)}", "DEBUG")
-        self.socat_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Inherit the bridge log so socat errors are not discarded.
+        self.socat_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL)
 
         time.sleep(3)
 
-        for device in ["/dev/ttyACM0", self.virtual_device]:
+        for device in [self.gps_device, self.virtual_device]:
             if os.path.exists(device):
                 os.chmod(device, 0o666)
                 self.logger.log(f"Device created and permissions set: {device}", "VERBOSE")
@@ -316,8 +326,13 @@ class GPSBridge:
 
         self.logger.log(f"Starting GPS bridge (PID {os.getpid()})", "INFO")
 
-        self.create_virtual_gps()
-        self.logger.log(f"Virtual GPS devices created: {self.virtual_device} <-> /dev/ttyACM0", "INFO")
+        try:
+            self.create_virtual_gps()
+        except Exception as e:
+            self.logger.log(f"Could not create virtual GPS devices: {e}", "ERROR")
+            self.cleanup()
+            return
+        self.logger.log(f"Virtual GPS devices created: {self.virtual_device} <-> {self.gps_device}", "INFO")
 
         if not self.wait_for_initial_position():
             self.logger.log("CRITICAL: Failed to get initial position, exiting", "ERROR")
@@ -381,14 +396,33 @@ class GPSManager:
         self.bridge_pid_file = FILE_PATHS['bridge_pid_file']
         self.service_pid_file = FILE_PATHS['service_pid_file']
         self.gps_dbus_path = FILE_PATHS['gps_dbus_path']
+        self.gps_device = FILE_PATHS['gps_device']
+        self.dbus_name = 'com.victronenergy.gps.ve_' + os.path.basename(self.gps_device)
 
     def get_pid(self, pid_file):
         try:
             if os.path.exists(pid_file):
                 with open(pid_file, 'r') as f:
                     pid = int(f.read().strip())
+                    if pid <= 1:
+                        return None
                     try:
                         os.kill(pid, 0)
+                        # kill(pid, 0) also succeeds for zombies and reused PIDs.
+                        stat = Path(f'/proc/{pid}/stat').read_text()
+                        if stat.rsplit(')', 1)[1].split()[0] == 'Z':
+                            os.unlink(pid_file)
+                            return None
+                        argv = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
+                        if pid_file == self.service_pid_file:
+                            expected = os.fsencode(self.gps_dbus_path)
+                            valid = expected in argv and os.fsencode(self.gps_device) in argv
+                        elif pid_file == self.bridge_pid_file:
+                            valid = b'run-bridge' in argv and os.fsencode(os.path.abspath(__file__)) in argv
+                        else:
+                            valid = True
+                        if not valid:
+                            return None
                         return pid
                     except OSError:
                         os.unlink(pid_file)
@@ -435,7 +469,7 @@ class GPSManager:
         if os.path.exists(self.service_pid_file):
             os.unlink(self.service_pid_file)
 
-        subprocess.run(['pkill', '-f', 'gps_dbus.*ttyACM0'],
+        subprocess.run(['pkill', '-f', 'gps_dbus.*' + re.escape(self.gps_device)],
                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def stop_gps_bridge(self):
@@ -450,53 +484,72 @@ class GPSManager:
         if os.path.exists(self.bridge_pid_file):
             os.unlink(self.bridge_pid_file)
 
-        subprocess.run(['pkill', '-f', 'socat.*ttyACM0'],
+        subprocess.run(['pkill', '-f', 'socat.*' + re.escape(self.gps_device)],
                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def check_gps_data(self, timeout=5):
-        self.logger.log(f"Checking for GPS data on /dev/ttyACM0 (timeout: {timeout}s)...", "VERBOSE")
+        return bool(self.read_gps_data(timeout))
 
-        if not os.path.exists("/dev/ttyACM0"):
-            self.logger.log("Device /dev/ttyACM0 does not exist", "VERBOSE")
-            return False
+    def gps_readers(self):
+        readers = []
+        for entry in Path('/proc').iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                argv = (entry / 'cmdline').read_bytes().split(b'\0')
+                # Inspect only GPS driver commands; never print MQTT argv/passwords.
+                if argv and os.path.basename(os.fsdecode(argv[0])) == 'gps_dbus':
+                    if os.fsencode(self.gps_device) in argv:
+                        readers.append(int(entry.name))
+            except OSError:
+                pass
+        return sorted(readers)
 
+    def read_gps_data(self, timeout=5):
+        if self.gps_readers():
+            self.logger.log("Refusing serial read while gps_dbus is running; it would steal GPS input", "ERROR")
+            return b''
+        fd = None
         try:
-            proc = subprocess.Popen(['cat', '/dev/ttyACM0'],
-                                   stdout=subprocess.PIPE,
-                                   stderr=subprocess.DEVNULL)
-
-            for i in range(timeout * 2):
-                if proc.poll() is not None:
+            fd = os.open(self.gps_device, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+            deadline = time.monotonic() + timeout
+            data = bytearray()
+            while time.monotonic() < deadline:
+                ready, _, _ = select.select([fd], [], [], max(0, deadline - time.monotonic()))
+                if not ready:
                     break
-                time.sleep(0.5)
-                try:
-                    data = proc.stdout.read(100)
-                    if data:
-                        proc.terminate()
-                        self.logger.log(f"GPS data detected: {data[:50]}", "DEBUG")
-                        return True
-                except:
-                    pass
-
-            proc.terminate()
-            proc.wait(timeout=2)
-            return False
-
-        except Exception as e:
-            self.logger.log(f"Error checking GPS data: {e}", "ERROR")
-            return False
+                chunk = os.read(fd, 512)
+                if not chunk:
+                    break
+                data.extend(chunk)
+                if b'\n' in data:
+                    return bytes(data)
+            return bytes(data)
+        except OSError as e:
+            self.logger.log(f"Error reading GPS data: {e}", "ERROR")
+            return b''
+        finally:
+            if fd is not None:
+                os.close(fd)
 
     def start_gps_bridge(self):
         self.logger.log("Starting GPS bridge...", "INFO")
 
-        cmd = [sys.executable, __file__, 'run-bridge']
+        cmd = [sys.executable, os.path.abspath(__file__), 'run-bridge']
         if self.logger.verbose:
             cmd.append('-v')
         if self.logger.debug:
             cmd.append('-d')
 
         self.logger.log(f"Running: {' '.join(cmd)}", "DEBUG")
-        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            with open(FILE_PATHS['bridge_log'], 'ab', buffering=0) as log:
+                log.write(f"\n=== GPS bridge launch {datetime.now().isoformat()} ===\n".encode())
+                subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log,
+                                 stderr=subprocess.STDOUT, start_new_session=True)
+        except OSError as e:
+            self.logger.log(f"Could not start GPS bridge: {e}", "ERROR")
+            return False
 
         time.sleep(2)
 
@@ -509,7 +562,7 @@ class GPSManager:
 
         self.logger.log("Waiting for virtual GPS device...", "VERBOSE")
         for i in range(15):
-            if os.path.exists("/dev/ttyACM0"):
+            if os.path.exists(self.gps_device):
                 self.logger.log("Virtual GPS device created", "INFO")
                 break
             time.sleep(2)
@@ -526,70 +579,81 @@ class GPSManager:
             time.sleep(2)
             self.logger.log(f"Waiting for data... ({i+1}/60)", "VERBOSE")
 
-        if self.get_pid(self.bridge_pid_file):
-            self.logger.log("WARNING: No data detected but bridge is running, continuing...", "VERBOSE")
-            return True
-        else:
-            self.logger.log("ERROR: Bridge process died", "ERROR")
+        self.logger.log(f"No GPS data detected; inspect {FILE_PATHS['bridge_log']}", "ERROR")
+        return False
+
+    def dbus_owner_pid(self):
+        try:
+            result = subprocess.run(
+                ['dbus-send', '--system', '--print-reply',
+                 '--dest=org.freedesktop.DBus', '/org/freedesktop/DBus',
+                 'org.freedesktop.DBus.GetConnectionUnixProcessID',
+                 'string:' + self.dbus_name],
+                capture_output=True, text=True, timeout=3)
+            match = re.search(r'uint32\s+(\d+)', result.stdout)
+            if result.returncode == 0 and match:
+                return int(match.group(1))
+        except (OSError, subprocess.TimeoutExpired) as e:
+            self.logger.log(f"Could not query D-Bus owner: {e}", "DEBUG")
+        return None
+
+    def start_gps_service(self):
+        self.logger.log("Starting GPS service...", "INFO")
+        if self.gps_readers():
+            self.logger.log("Another gps_dbus already reads this device; inspect serial-starter before starting a second reader", "ERROR")
             return False
+        cmd = [self.gps_dbus_path, '-v', '--banner', '--log-before', '10',
+               '--dbus', 'system', '--timeout', '60', '-s', self.gps_device, '-b', '4800']
+        if self.logger.debug:
+            cmd.append('-v')
+        try:
+            with open(FILE_PATHS['service_log'], 'ab', buffering=0) as log:
+                log.write(f"\n=== GPS driver launch {datetime.now().isoformat()} ===\n".encode())
+                proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log,
+                                        stderr=subprocess.STDOUT, start_new_session=True)
+            Path(self.service_pid_file).write_text(str(proc.pid))
+        except OSError as e:
+            self.logger.log(f"Could not start GPS service: {e}", "ERROR")
+            return False
+        self.logger.log(f"GPS service started with PID {proc.pid}; log: {FILE_PATHS['service_log']}", "INFO")
+        owner = None
+        for i in range(15):
+            time.sleep(1)
+            rc = proc.poll()
+            if rc is not None:
+                if os.path.exists(self.service_pid_file):
+                    os.unlink(self.service_pid_file)
+                self.logger.log(f"GPS service exited during startup (return code {rc}); see {FILE_PATHS['service_log']}", "ERROR")
+                return False
+            owner = self.dbus_owner_pid()
+            if i >= 4 and owner == proc.pid:
+                self.logger.log(f"GPS service owns {self.dbus_name}; registration is not proof of a valid fix", "INFO")
+                return True
+        self.logger.log(f"D-Bus registration not confirmed for PID {proc.pid} (owner: {owner}); stopping failed startup", "ERROR")
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        if os.path.exists(self.service_pid_file):
+            os.unlink(self.service_pid_file)
+        return False
 
-	def start_gps_service(self):
-		self.logger.log("Starting GPS service...", "INFO")
-
-		# Use setsid to completely detach from controlling terminal
-		cmd = f"setsid {self.gps_dbus_path} --banner --dbus system --timeout 60 -s /dev/ttyACM0 -b 4800 </dev/null >/dev/null 2>&1 &"
-		
-		self.logger.log(f"Running: {cmd}", "DEBUG")
-		
-		subprocess.run(cmd, shell=True, check=False)
-		
-		time.sleep(3)
-
-		# Find PID
-		result = subprocess.run(['ps'], capture_output=True, text=True)
-		gps_pid = None
-		for line in result.stdout.splitlines():
-			if 'gps_dbus' in line and '/dev/ttyACM0' in line and 'grep' not in line:
-				parts = line.split()
-				gps_pid = int(parts[0])
-				break
-
-		if not gps_pid:
-			self.logger.log("ERROR: Could not find gps_dbus process", "ERROR")
-			return False
-
-		with open(self.service_pid_file, 'w') as f:
-			f.write(str(gps_pid))
-
-		self.logger.log(f"GPS service started with PID {gps_pid}", "INFO")
-
-		# Health checks
-		for i in range(5):
-			time.sleep(1)
-			if not self.get_pid(self.service_pid_file):
-				self.logger.log("ERROR: GPS service died during startup", "ERROR")
-				return False
-			self.logger.log(f"Service health check {i+1}/5: OK", "VERBOSE")
-
-		# Final D-Bus verification
-		time.sleep(2)
-		try:
-			result = subprocess.run(
-				['dbus-send', '--system', '--print-reply',
-				 '--dest=org.freedesktop.DBus', '/org/freedesktop/DBus',
-				 'org.freedesktop.DBus.ListNames'],
-				capture_output=True, text=True, timeout=5
-			)
-			
-			if 'com.victronenergy.gps' in result.stdout:
-				self.logger.log("GPS service registered on D-Bus", "INFO")
-			else:
-				self.logger.log("WARNING: GPS service not found on D-Bus (may need more time)", "VERBOSE")
-		except Exception as e:
-			self.logger.log(f"Could not verify D-Bus registration: {e}", "DEBUG")
-
-		self.logger.log("GPS service is running", "INFO")
-		return True
+    def status(self):
+        print("=== GPS System Status ===")
+        for name, path in [('GPS Bridge', self.bridge_pid_file), ('GPS Service', self.service_pid_file)]:
+            pid = self.get_pid(path)
+            print(f"{name}: " + (f"RUNNING (PID {pid})" if pid else "NOT RUNNING"))
+        for name, path in [('Virtual GPS device', self.gps_device),
+                           ('Internal virtual device', FILE_PATHS['virtual_device'])]:
+            print(f"{name}: " + (f"PRESENT ({os.path.realpath(path)})" if os.path.exists(path) else "MISSING"))
+        print(f"GPS driver readers for {self.gps_device}: {self.gps_readers()}")
+        print(f"D-Bus owner of {self.dbus_name}: {self.dbus_owner_pid()}")
+        print("GPS data: NOT PROBED (status never consumes the driver's serial input)")
+        print(f"Bridge log: {FILE_PATHS['bridge_log']}")
+        print(f"Driver log: {FILE_PATHS['service_log']}")
+        print("To inspect a fix, use the GPS values in the UI or the D-Bus GetValue method.")
 
     def start(self):
         self.logger.log("Starting GPS system...", "INFO")
@@ -623,26 +687,15 @@ class GPSManager:
     def restart(self):
         self.stop()
         time.sleep(3)
-        self.start()
+        return self.start()
 
     def test_data(self):
         self.logger.log("Testing GPS data flow for 10 seconds...", "INFO")
-        if not os.path.exists("/dev/ttyACM0"):
-            self.logger.log("ERROR: /dev/ttyACM0 does not exist", "ERROR")
-            return
-
-        proc = subprocess.Popen(['cat', '/dev/ttyACM0'], stdout=subprocess.PIPE)
-        try:
-            time.sleep(10)
-            proc.terminate()
-            data = proc.stdout.read(500)
-            if data:
-                print("\nCaptured GPS data:")
-                print(data.decode('ascii', errors='ignore'))
-            else:
-                print("\nNo data captured")
-        except Exception as e:
-            self.logger.log(f"Error: {e}", "ERROR")
+        data = self.read_gps_data(timeout=10)
+        if data:
+            print(data.decode('ascii', errors='replace'))
+            return True
+        return False
 
 
 def main():
@@ -689,11 +742,11 @@ For more information, see the README.md file.
         elif args.command == 'stop':
             manager.stop()
         elif args.command == 'restart':
-            manager.restart()
+            sys.exit(0 if manager.restart() else 1)
         elif args.command == 'status':
             manager.status()
         elif args.command == 'test-data':
-            manager.test_data()
+            sys.exit(0 if manager.test_data() else 1)
 
 
 if __name__ == "__main__":
